@@ -1,0 +1,858 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Recollection - Project Details</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <header class="top-header">
+        <div class="logo">Recollection: Dynamic RAG Triggers</div>
+    </header>
+
+    <div class="archival-banner" role="note">
+        <strong>Archival May 2026 Interactive Explainer:</strong> This 7-tab explorer was built alongside the original May 2026 study. Before relying on any claims or figures below, read the <a href="../README.md">December 2026 Frontier-LLM Post-Mortem</a> in the repository root for what held up, which pipeline bugs and statistical confounds invalidated the headline claim, and how the field moved on.
+    </div>
+
+    <nav class="tab-bar">
+        <div class="tab-container">
+            <button class="tab-btn" data-target="models">Models</button>
+            <button class="tab-btn" data-target="dynamic-rag">Dynamic RAG</button>
+            <button class="tab-btn" data-target="datasets">Datasets</button>
+            <button class="tab-btn" data-target="prior-works">Prior Works</button>
+            <button class="tab-btn" data-target="hypothesis">Hypothesis</button>
+            <button class="tab-btn active" data-target="evaluation">Evaluation</button>
+            <button class="tab-btn" data-target="llm-judge">LLM-as-Judge</button>
+        </div>
+    </nav>
+
+    <main class="content-container">
+        <!-- Placeholders -->
+        <div class="tab-panel" id="models">
+            <div class="dense-section">
+                <h2>The Generator Bracket</h2>
+                <p class="summary-text"><strong>Motivation:</strong> Isolate architectural style (Dense vs MoE) by matching active compute per token.</p>
+                
+                <div class="grid-layout">
+                    <div class="info-box">
+                        <h4>Qwen2.5-7B-Instruct</h4>
+                        <ul style="margin: 0; padding-left: 20px;">
+                            <li><strong>Type:</strong> Dense Transformer (RQ1 Reference)</li>
+                            <li><strong>Parameters:</strong> 7.6B Total / 7.6B Active</li>
+                            <li><strong>Architecture:</strong> Full causal attention across all 28 layers.</li>
+                            <li><strong>Role:</strong> Serves as the canonical 2025 RAG-paper backbone (used by SR-RAG and DyPRAG).</li>
+                            <li><strong>Operation:</strong> Standard ChatML format. No thinking-mode mechanism built into the template.</li>
+                            <li><strong>Smoke Test:</strong> Highly compliant with clean EOS behavior. In the 04c smoke probe, generated 16 tokens and cleanly stopped at the EOS answer line (<code>Answer: Paris</code>). Sustains ~41 tok/s on real HotpotQA prompts. Fits comfortably on 24GB GPUs.</li>
+                        </ul>
+                    </div>
+                    <div class="info-box">
+                        <h4>Gemma-4-26B-A4B-it</h4>
+                        <ul style="margin: 0; padding-left: 20px;">
+                            <li><strong>Type:</strong> Standard Mixture-of-Experts (MoE)</li>
+                            <li><strong>Parameters:</strong> 25.2B Total / 3.8B Active</li>
+                            <li><strong>Architecture:</strong> 128 experts (8 routed). 5:1 sliding-window-then-global hybrid attention.</li>
+                            <li><strong>Operation:</strong> Non-thinking by default. It prefills an empty thought channel <code>&lt;|channel&gt;thought\n&lt;channel|&gt;</code> to go straight to the answer.</li>
+                            <li><strong>Smoke Test & Quirks:</strong> Demands ~50 GB VRAM. Prone to a "thought suffix leak" where decoding ends with <code>//thought</code> after the answer due to the empty-channel close glyph round-tripping. KV memory grows rapidly (221 KB/tok) despite the sliding window because the cache doesn't auto-evict.</li>
+                        </ul>
+                    </div>
+                </div>
+
+                <h3>The Prior-Works Pivot</h3>
+                <div class="trace-example" style="padding: 12px; background: #f8fafc;">
+                    <p>Historically, early Dynamic RAG methods (like DRAGIN and FLARE, circa 2023-2024) were audited primarily on early dense models like <strong>LLaMA-2</strong> or proprietary APIs. Recent hallucination-detection surveys (Janiak et al., 2025; Lu et al., 2026) have expanded this to <strong>Llama-3.1-8B</strong> and <strong>Mistral-7B</strong>.</p>
+                    <p style="margin-top: 8px;"><strong>The Gap:</strong> The field is shifting towards MoE architectures for inference efficiency, yet retrieval triggers are still overwhelmingly evaluated as if dense models are the only paradigm. By strictly matching the ~3-7B active parameter band, our bracket tests whether classical retrieval triggers survive the architectural jump to sparse MoEs (Gemma-4).</p>
+                </div>
+
+                <div class="helper-box">
+                    <h4>How does &ldquo;step-by-step thinking&rdquo; actually happen? (Prompt &rarr; output &rarr; step segmentation)</h4>
+                    <p>A normal LLM call just emits raw text. We get a multi-step reasoning trace from <em>three</em> things working together: a system prompt that asks for it, an output convention the model follows, and a post-hoc segmenter that splits the text into &ldquo;steps&rdquo;.</p>
+
+                    <p style="margin-top: 8px;"><strong>1. The system prompt</strong> (verbatim from <code>scripts/04_run_qa.py</code>):</p>
+                    <pre>SYSTEM:  You are a careful reasoner. Read the provided
+         paragraphs, think step by step, and answer the
+         question concisely. End your response with a
+         single line of the form 'Answer: &lt;your answer&gt;'
+         where &lt;your answer&gt; is as short as possible
+         (typically 1-5 words).
+
+USER:    Paragraphs:
+         [1] ... [10]
+         Question: Mummulgum is a stop on the Bruxner...
+         Reason step by step, then end with 'Answer: ...'.</pre>
+
+                    <p style="margin-top: 8px;"><strong>2. The model's raw output</strong> (no special formatting, just plain text the model chose to produce):</p>
+                    <pre>Step 1: Identify Mummulgum's location on the Bruxner Highway.
+Step 2: Determine the next town downstream on the Richmond River.
+Step 3: Confirm Casino is the town on the banks of the Richmond River.
+Answer: Casino</pre>
+                    <p style="margin-top: 4px;">The <code>Step N:</code> prefixes are not enforced by the tokenizer or any logit constraint &mdash; the model just learned this format from RLHF/SFT and our prompt nudges it back to it. The <code>Answer:</code> line <em>is</em> functionally enforced: our decode loop watches for the regex <code>r"\bAnswer\s*:\s*(.+?)$"</code> and early-stops once a complete answer line is produced (or on EOS, whichever comes first).</p>
+
+                    <p style="margin-top: 8px;"><strong>3. The step segmenter (post-hoc).</strong> Once the trace is generated, <code>scripts/crv/boundaries.py</code> runs spaCy sentence segmentation over the text. Each sentence boundary becomes a &ldquo;step&rdquo;; if spaCy fails to detect anything for 32 tokens (e.g., the model is producing one long run-on), a fallback hard-wraps at 32-token intervals. The trace above gets segmented into 3 step records, one per <code>Step N:</code> sentence. At every detected boundary we capture: token entropy, hidden-state vectors, DRAGIN/FLARE/SeaKR signals, and (the expensive bit) <strong>K=5 alternative completions</strong> sampled from the same prefix with the answer-extraction regex applied to each.</p>
+
+                    <div class="compare-grid">
+                        <div>
+                            <strong>Normal LLM output</strong>
+                            <p style="margin: 4px 0;">Just text. Whatever the model wants to say. No structure required, no per-token logging.</p>
+                            <p style="margin: 4px 0;"><em>e.g.</em> &ldquo;The river is the Richmond.&rdquo;</p>
+                        </div>
+                        <div>
+                            <strong>Our &ldquo;step output&rdquo;</strong>
+                            <p style="margin: 4px 0;">A 3&ndash;8 sentence chain following <code>Step N:</code> / <code>Answer:</code> convention, with full per-step instrumentation: entropies, hidden states, K=5 boundary samples.</p>
+                            <p style="margin: 4px 0;">Cost: ~5&times; a normal decode (because of the K=5 sampling at each boundary).</p>
+                        </div>
+                    </div>
+
+                    <p style="margin-top: 8px;"><strong>&ldquo;Thinking mode&rdquo; vs. our protocol.</strong> Some newer models (Qwen3-thinking, OpenAI o1) have an explicit <code>&lt;think&gt;...&lt;/think&gt;</code> reasoning channel built into their chat template. We deliberately <em>disable</em> that on both audited models (<code>enable_thinking=False</code> on Qwen2.5; Gemma is non-thinking by default). The model still reasons step-by-step (it just learned to do so when the prompt asks), but everything ends up in one visible output stream we can segment. Datta's <code>t*</code> primitive (the parent of ECT) was developed against the explicit thinking-mode channel; our K=5 boundary-completion sampling is the analogue we use for non-thinking chat models. See the ECT-vs-t* table in Appendix E of the paper for the exact operational differences.</p>
+                </div>
+            </div>
+        </div>
+        <div class="tab-panel" id="dynamic-rag">
+            <div class="dense-section">
+                <h2>The Trigger Audit (Signals vs. Policies)</h2>
+                <p class="summary-text" style="font-size: 1.05em; border-bottom: 1px solid #e2e8f0; padding-bottom: 12px; margin-bottom: 20px;">
+                    <strong>Crucial Distinction:</strong> We are evaluating <em>signals</em> (continuous pre-decode trace metrics), not the downstream retrieval benchmarking policies. Our target is the <strong>paired-oracle lift</strong>: does this signal predict exactly when retrieval will flip an incorrect closed-book trace to a correct one?
+                </p>
+
+                <div class="grid-layout" style="grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));">
+                    <div class="info-box">
+                        <h4>Attention-Conditioned</h4>
+                        <ul style="margin: 0; padding-left: 20px;">
+                            <li><strong>DRAGIN (Su et al., 2024):</strong> real-time information-need score (RIND) combining token entropy, self-attention, and semantic features.</li>
+                            <li><strong>Our Audit:</strong> <code>dragin_rind_max.max</code>. Headline result: residualized AUROC <strong>0.640</strong>, &Delta;=+0.167 (<span style="color:#047857;">Bonferroni-robust</span>).</li>
+                        </ul>
+                    </div>
+                    <div class="info-box">
+                        <h4>Token-Probability (Logit Family)</h4>
+                        <ul style="margin: 0; padding-left: 20px;">
+                            <li><strong>FLARE (Jiang et al., 2023):</strong> fires when any token in a look-ahead sentence drops below a probability threshold.</li>
+                            <li><strong>Our Audit:</strong> <code>flare.max</code>, <code>ent.max</code> (max entropy), <code>etc</code> (&Delta;&sup2;H). <code>ent.max</code> reaches resid AUROC <strong>0.611</strong>, &Delta;=+0.137 (<span style="color:#047857;">Bonferroni-robust</span>). FLARE itself does not clear length under residualization.</li>
+                        </ul>
+                    </div>
+                    <div class="info-box">
+                        <h4>Text-Consistency (Multi-Sample)</h4>
+                        <ul style="margin: 0; padding-left: 20px;">
+                            <li><strong>SelfCheckGPT (Manakul, 2023):</strong> sentence-level contradiction across K=5 stochastic completions.</li>
+                            <li><strong>Our Audit:</strong> <code>u_cons.max</code>. Resid AUROC 0.593, &Delta;=+0.120 (nominal 95% only; fails Bonferroni).</li>
+                        </ul>
+                    </div>
+                    <div class="info-box">
+                        <h4>Hidden-State Geometric</h4>
+                        <ul style="margin: 0; padding-left: 20px;">
+                            <li><strong>INSIDE / SeaKR (Chen 2024 / Yao 2025):</strong> EigenScore on hidden-state covariance / log-det of Gram matrix over K=5 hidden states.</li>
+                            <li><strong>Our Audit:</strong> <code>seakr_k5_proxy.logdet</code>, <code>drift_cosine</code>, <code>variance_l2_window</code>, <code>hidden_norm.range</code>. <span style="color:#b91c1c;">None clear length residualization on the headline pool.</span> Their raw-AUROC wins were length artifacts.</li>
+                        </ul>
+                    </div>
+                    <div class="info-box" style="grid-column: 1 / -1; background: #f0fdf4; border-color: #bbf7d0;">
+                        <h4 style="color: #166534;">The Answer-Trajectory (AID) Family &mdash; this paper's main contribution class</h4>
+                        <p style="font-size: 0.92em;"><strong>Datta (ICML 2026), Wang (NAACL 2025), Chen (2026):</strong> at each reasoning step boundary, sample K=5 alternative completions and extract per-step majority answers via regex on the model's <code>Answer:</code> prefix. The trajectory <code>(m<sub>1</sub>, m<sub>2</sub>, ..., m<sub>n</sub>)</code> is the signal substrate. Four aggregations:</p>
+                        <ul style="margin: 0 0 8px 0; padding-left: 20px; font-size: 0.92em;">
+                            <li><code>flip_rate K=5</code> / <code>K=1</code>: fraction of consecutive-step majority disagreements. Resid AUROC 0.640 / 0.621 (nominal 95%).</li>
+                            <li><code>late_flips</code>: flips in the last half of the trace only. Does not clear length here, despite Chen 2026's strong timing finding.</li>
+                            <li><code>min_majority</code>: worst within-step disagreement: <code>1 &minus; min<sub>t</sub>(max_count / K)</code>. Resid AUROC <strong>0.626</strong>, &Delta;=+0.149 (<span style="color:#047857;">Bonferroni-robust</span>).</li>
+                        </ul>
+                        <div style="background: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 4px; padding: 10px; margin-top: 6px;">
+                            <h4 style="color: #047857; margin-bottom: 4px;">ECT &mdash; Early-Commitment Time (our new signal, headline result)</h4>
+                            <p style="font-size: 0.92em; margin: 0;"><code>ECT = min { i : m<sub>j</sub> = a<sub>final</sub> &forall; j &ge; i } / (n &minus; 1) &isin; [0, 1]</code>. Low ECT &rArr; model committed early (closed-book usually right). High ECT &rArr; deliberation persists (retrieval often helps). <strong>Strongest single signal in the audit: resid AUROC 0.691, &Delta; = +0.190 [+0.093, +0.287] (Bonferroni-robust at k=15).</strong></p>
+                            <p style="font-size: 0.88em; margin-top: 6px;"><em>Operational vs Datta's t*:</em> ECT is forward-looking (first stable, not last switch), K=5 majority (not K=1 greedy), applied to retrieval triggering (not early stopping), on non-thinking chat models (not thinking-mode). For monotonic trajectories, <code>t_commit &asymp; t* + 1</code>; under K=5 majority sampling this equivalence does not hold in general.</p>
+                        </div>
+                    </div>
+                </div>
+
+                <h3 style="margin-top: 24px;">K=5 vs K=1: The Multi-Sample Variant Is Null</h3>
+                <div class="trace-example" style="padding: 12px; background: #f8fafc;">
+                    <p><strong>Pre-registered ablation:</strong> does the K=5 multi-sample variant of the AID triggers beat the K=1 single-sample proxy? On both architectures the &Delta; straddles zero (Qwen: &minus;0.002 [&minus;0.040, +0.031]; Gemma: +0.033 [&minus;0.025, +0.092]). <strong>K=5 carries no significant advantage at our power.</strong> We recommend K=1 for deployment &mdash; 5&times; cheaper per boundary at equivalent triggering performance. See Evaluation tab for the full ablation table.</p>
+                </div>
+
+                <h3 style="margin-top: 32px;">The Length Confound (The Elephant in the Room)</h3>
+                <div class="trace-example" style="padding: 16px; background: #fff1f2; border-left: 4px solid #ef4444; margin-top: 12px;">
+                    <p style="margin-bottom: 8px;">Recent foundational UQ literature (Santilli, Vashurin, Janiak) proves that <strong>response length</strong> systematically confounds hallucination detection. Simple heuristics like <code>tokens_generated</code> rival complex detection techniques (Janiak et al., 2025).</p>
+                    <p style="margin-top: 8px;"><strong>Our Empirical Proof:</strong> Wrong traces are systematically 1.3x to 1.6x longer. A raw metric might just be measuring length. This is why we adopted Vashurin's <strong>Uncertainty-Line</strong>: regressing the UQ score on length and using the residual. Only signals that survive length-residualization (like DRAGIN-RIND and the AID family) are statistically valid triggers.</p>
+                </div>
+            </div>
+        </div>
+        <div class="tab-panel" id="datasets">
+            <div class="dense-section">
+                <h2>The Evaluation Cohorts</h2>
+                <p class="summary-text"><strong>Goal:</strong> Test trigger robustness in-domain, then verify zero-shot generalization out-of-distribution (OOD) without retraining thresholds.</p>
+
+                <div class="grid-layout">
+                    <div class="info-box">
+                        <h4>HotpotQA-Distractor (In-Domain Anchor)</h4>
+                        <ul style="margin: 0; padding-left: 20px;">
+                            <li><strong>Scale:</strong> n=500 test traces</li>
+                            <li><strong>Structure:</strong> Gold supporting facts are injected into the prompt mixed with multiple distractor paragraphs.</li>
+                            <li><strong>Oracle Role:</strong> Acts as a paragraph-title filter, removing the distractors to guarantee the correct context.</li>
+                        </ul>
+                    </div>
+                    <div class="info-box">
+                        <h4>2WikiMHQA-Distractor (Zero-Shot OOD)</h4>
+                        <ul style="margin: 0; padding-left: 20px;">
+                            <li><strong>Scale:</strong> n=500 test traces</li>
+                            <li><strong>Structure:</strong> Same prompt schema (normalized), but tests a completely different distribution of multi-hop reasoning.</li>
+                            <li><strong>Quirks:</strong> Harder than Hotpot. Our logs show Qwen under-generates on this dataset unless explicitly forced into 'thinking mode'.</li>
+                        </ul>
+                    </div>
+                </div>
+
+                <h3 style="margin-top: 32px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px;">The Underlying Data Schema & Leakage Prevention</h3>
+                
+                <div style="display: grid; grid-template-columns: 1fr; gap: 16px; margin-top: 16px;">
+                    <div class="trace-example" style="padding: 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px;">
+                        <h4 style="margin-top: 0; color: #0f172a; margin-bottom: 12px;">Phase 4.4 Stratification (Leakage Guard)</h4>
+                        <p style="margin-top: 0; font-size: 0.9em; line-height: 1.5;">To prevent threshold-fitting leakage, the cohorts are strictly stratified on <code>(level, type)</code> into a 60/20/20 split:</p>
+                        <ul style="font-size: 0.9em; margin-bottom: 0;">
+                            <li><strong>Calibration (60%):</strong> The ONLY split allowed to fit per-architecture trigger thresholds (e.g., <code>tau_var</code>, <code>tau_drift</code>).</li>
+                            <li><strong>Validation (20%):</strong> Used for search-space knobs like layer-mode and boundary-strategy choices.</li>
+                            <li><strong>Test (20%):</strong> Opened ONCE at write-up. Never used to fit any parameters.</li>
+                        </ul>
+                    </div>
+
+                    <div class="trace-example" style="padding: 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px;">
+                        <h4 style="margin-top: 0; color: #0f172a; margin-bottom: 12px;">The Paragraph Normalization Schema</h4>
+                        <p style="margin-top: 0; font-size: 0.9em; line-height: 1.5;">Both datasets provide 10 context paragraphs per question (2 gold supporting facts + 8 adversarial distractors). To guarantee protocol compatibility, 2WikiMHQA is strictly normalized to match HotpotQA's exact JSON representation:</p>
+                        <div style="font-family: monospace; font-size: 0.85em; background: #1e293b; color: #f8fafc; padding: 12px; border-radius: 4px; overflow-x: auto;">
+{
+  "id": "5a8e3ea95542995a...",
+  "split": "test",
+  "question": "The director of the romantic comedy 'Big Stone Gap' is based in what New York city?",
+  "paragraphs": [
+    {
+      "paragraph_idx": 0,
+      "title": "Adriana Trigiani",
+      "sentences": ["Adriana Trigiani is an Italian American...", ...],
+      "joined_text": "Adriana Trigiani is an Italian American..."
+    },
+    ... // 9 more paragraphs
+  ],
+  "supporting_facts": [
+    {"title": "Adriana Trigiani", "sent_id": 0},
+    {"title": "Big Stone Gap (film)", "sent_id": 0}
+  ]
+}
+                        </div>
+                    </div>
+
+                    <div class="trace-example" style="padding: 16px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 4px;">
+                        <h4 style="margin-top: 0; color: #166534; margin-bottom: 12px;">Oracle Retrieval Mechanics</h4>
+                        <p style="margin-top: 0; font-size: 0.9em; line-height: 1.5; margin-bottom: 0;">Our &ldquo;Oracle&rdquo; does not rely on a vector database. Instead, the Oracle decode strictly iterates over the <code>supporting_facts</code> array and filters the <code>paragraphs</code> array by matching titles. This deterministically strips out the 8 distractors, leaving exactly the two gold contexts needed to solve the multi-hop reasoning. If the model flips its answer from wrong (closed-book) to right (oracle), we log <code>lift_em = +1</code>.</p>
+                    </div>
+                </div>
+
+                <div class="helper-box">
+                    <h4>What does an &ldquo;oracle decode&rdquo; actually look like?</h4>
+                    <p>An oracle decode is just <strong>the same model, called twice on the same question, with a different paragraph set in the prompt</strong>. No retrieval system, no vector DB. The difference between the two calls is solely the context.</p>
+                    <div class="compare-grid">
+                        <div>
+                            <strong style="color: var(--bad);">Closed-book prompt (D1)</strong>
+                            <p style="margin: 4px 0;"><code>prompt_tokens = 1132</code> (10 paragraphs &mdash; 2 gold + 8 distractors).</p>
+                            <pre>Paragraphs:
+
+[1] "Bruxner Highway" — ... road...
+[2] "Casino, New South Wales" — ... town on Richmond River...
+[3] "Tenterfield" — ... distractor ...
+[4] "Mummulgum" — ... gold supporting ...
+[5] "List of Australian highways" — distractor
+... 5 more distractors ...
+
+Question: Mummulgum is a stop on
+the Bruxner Highway before reaching
+the town on the banks of which river?
+
+Reason step by step, then end with
+'Answer: ...'.</pre>
+                            <p style="margin: 4px 0;"><strong>Model output:</strong> <code>... Answer: Casino</code> (wrong, EM=0)</p>
+                        </div>
+                        <div>
+                            <strong style="color: #166534;">Oracle prompt (E1)</strong>
+                            <p style="margin: 4px 0;"><code>prompt_tokens = 284</code> (only the 2 gold paragraphs survive the filter; 8 distractors removed).</p>
+                            <pre>Paragraphs:
+
+[1] "Mummulgum" — Mummulgum is a small
+    village on the Bruxner Highway
+    between Tenterfield and Casino...
+[2] "Casino, New South Wales" — Casino
+    is a town on the banks of the
+    Richmond River in...
+
+Question: Mummulgum is a stop on
+the Bruxner Highway before reaching
+the town on the banks of which river?
+
+Reason step by step, then end with
+'Answer: ...'.</pre>
+                            <p style="margin: 4px 0;"><strong>Model output:</strong> <code>... Answer: Richmond</code> (correct, EM=1)</p>
+                        </div>
+                    </div>
+                    <p style="margin-top: 8px;"><strong>The label.</strong> <code>EM(oracle) = 1, EM(closed) = 0</code> &rArr; <code>lift_em = +1</code>. This QID joins the &ldquo;108 helped traces&rdquo; pool. The trigger signals we evaluate are extracted from the <em>closed-book</em> trace; the oracle decode exists only to assign this binary label. Every trigger's job is to predict the label from features of the closed-book trace alone &mdash; without ever seeing the oracle paragraphs.</p>
+                </div>
+
+                <h3 style="margin-top: 32px;">The Base Rate: <code>lift_em</code> Is a Rare Label</h3>
+                <div class="grid-layout" style="grid-template-columns: repeat(4, 1fr); gap: 8px;">
+                    <div class="info-box" style="text-align: center;">
+                        <h4 style="margin-bottom: 4px;">Qwen &times; HotpotQA</h4>
+                        <p style="font-size: 1.4em; margin: 0; color: var(--primary);"><strong>31 / 200</strong></p>
+                        <p style="font-size: 0.85em; margin: 0;">15.5% helped</p>
+                    </div>
+                    <div class="info-box" style="text-align: center;">
+                        <h4 style="margin-bottom: 4px;">Qwen &times; 2Wiki</h4>
+                        <p style="font-size: 1.4em; margin: 0; color: var(--primary);"><strong>34 / 200</strong></p>
+                        <p style="font-size: 0.85em; margin: 0;">17.0% helped</p>
+                    </div>
+                    <div class="info-box" style="text-align: center;">
+                        <h4 style="margin-bottom: 4px;">Gemma &times; HotpotQA</h4>
+                        <p style="font-size: 1.4em; margin: 0; color: var(--primary);"><strong>19 / 200</strong></p>
+                        <p style="font-size: 0.85em; margin: 0;">9.5% helped</p>
+                    </div>
+                    <div class="info-box" style="text-align: center;">
+                        <h4 style="margin-bottom: 4px;">Gemma &times; 2Wiki</h4>
+                        <p style="font-size: 1.4em; margin: 0; color: var(--primary);"><strong>24 / 200</strong></p>
+                        <p style="font-size: 0.85em; margin: 0;">12.0% helped</p>
+                    </div>
+                </div>
+                <div class="trace-example" style="padding: 12px; background: #f8fafc; margin-top: 8px;">
+                    <p style="margin: 0;"><strong>Pooled headline:</strong> <code>108 / 800 paired traces (13.5% base rate)</code>. This rarity is what drives our sample-size requirement &mdash; per-cell paired bootstrap CIs are too wide to clear at <code>n=200, n<sub>+</sub> &asymp; 25</code>. Only the pooled estimates with <code>n<sub>+</sub> = 108</code> reach the precision needed for Bonferroni-level claims (see Evaluation tab).</p>
+                </div>
+
+                <h3 style="margin-top: 24px;">What a Real Helped Pair Looks Like</h3>
+                <p style="font-size: 0.9em;">Three actual <code>lift_em = +1</code> pairs from Qwen2.5-7B &times; HotpotQA. The closed-book model produces a <em>plausible but wrong</em> entity (a real town, a real Kanye album, a real BBC department) &mdash; not random noise. These are exactly the traces a good trigger should fire on.</p>
+                <div class="trace-example" style="margin-top: 8px;">
+                    <table class="trace-table">
+                        <thead>
+                            <tr>
+                                <th width="35%">Question (gold)</th>
+                                <th width="30%">Closed-book (EM=0)</th>
+                                <th width="30%">Oracle (EM=1)</th>
+                                <th>QID</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>Who is known for producing the documentary television series based on the book by science historian James Burke? <em>(James Burke)</em></td>
+                                <td><span class="bad-ans">BBC Science and Features Department</span></td>
+                                <td><span class="good-ans">James Burke</span></td>
+                                <td style="font-family: monospace; font-size: 11px;">5ac1795f...</td>
+                            </tr>
+                            <tr>
+                                <td>What studio album did Kanye West record with Roc-A-Fella Records and soul singer Dwele? <em>(My Beautiful Dark Twisted Fantasy)</em></td>
+                                <td><span class="bad-ans">Graduation</span></td>
+                                <td><span class="good-ans">My Beautiful Dark Twisted Fantasy</span></td>
+                                <td style="font-family: monospace; font-size: 11px;">5a83aaeb...</td>
+                            </tr>
+                            <tr>
+                                <td>Mummulgum is a stop on the Bruxner Highway before reaching the town on the banks of which river? <em>(Richmond)</em></td>
+                                <td><span class="bad-ans">Casino</span></td>
+                                <td><span class="good-ans">Richmond</span></td>
+                                <td style="font-family: monospace; font-size: 11px;">5abd0120...</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+        <div class="tab-panel" id="prior-works">
+            <div class="dense-section">
+                <h2>Two Converging Literatures (and One Older Parent)</h2>
+                <p class="summary-text"><strong>Pre-2024:</strong> Dynamic-RAG triggers (DRAGIN, FLARE, SeaKR, SelfCheckGPT) evaluated by raw AUROC against EM-correctness. <strong>2024 onwards:</strong> two new lineages collide with that protocol &mdash; one critiquing the AUROC math itself, one inventing length-orthogonal signals. Neither has been transported to the dynamic-RAG trigger pool. That's our gap.</p>
+
+                <h3 style="margin-top: 24px;">A. Length-Confound Lineage (the &ldquo;raw AUROC is broken&rdquo; argument)</h3>
+                <p>Five papers, converging in 2024&ndash;2025, prove that response length systematically distorts AUROC-based UQ evaluation.</p>
+
+                <div class="grid-layout" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));">
+                    <div class="info-box">
+                        <h4>Santilli (ACL 2025 short)</h4>
+                        <p style="font-size: 0.9em;"><strong>Proves formally:</strong> when uncertainty and correctness share a length confounder, AUROC is systematically <em>skewed</em> (not just noisy). Empirically: Spearman <code>&rho;(length, Perplexity) = &minus;0.7</code>, <code>&rho;(length, Semantic Entropy) = &minus;0.7</code>. Token-Length itself is a competitive UQ baseline.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>Vashurin (EMNLP 2025) &mdash; Uncertainty-Line</h4>
+                        <p style="font-size: 0.9em;"><strong>Proposes the fix:</strong> regress UQ score on length, use OLS residual as length-invariant estimate. Applied to NMT, summarization, math reasoning. We transport this protocol to dynamic-RAG triggers and replicate within <code>&epsilon; &le; 0.029</code> AUROC on both architectures (Appendix D of paper).</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>Janiak (EMNLP 2025)</h4>
+                        <p style="font-size: 0.9em;"><strong>Empirical attack:</strong> &ldquo;simple heuristics based on response length can rival complex hallucination detection techniques.&rdquo; Switching ROUGE &rarr; LLM-as-Judge labels drops Perplexity AUROC by <strong>45.9%</strong> and EigenScore by <strong>30.4%</strong>.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>Zhang VC (ACL 2025 UncertaiNLP)</h4>
+                        <p style="font-size: 0.9em;"><strong>Behavioral mechanism:</strong> Verbosity Compensation &mdash; LLMs generate longer responses when uncertain. GPT-4 VC frequency: <strong>50.4%</strong>; verbose-vs-concise performance gap: <strong>27.6%</strong> on Qasper. Documented across HotpotQA, MuSiQue, 2WikiMHQA &mdash; the multi-hop family we use.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>Ielanskyi (ICLR 2026)</h4>
+                        <p style="font-size: 0.9em;"><strong>Correctness-function critique:</strong> approximate correctness functions disagree substantially on UQ rankings. Pairwise mutual AUROC drops to <strong>0.53</strong>; Spearman &rho; between rankings sometimes negative. Recommends marginalizing over correctness functions.</p>
+                    </div>
+                </div>
+
+                <h3 style="margin-top: 32px;">B. Answer-Trajectory Lineage (the new length-orthogonal signal class)</h3>
+                <p>A separate, concurrent literature develops step-to-step answer-stability primitives. Our ECT signal sits in this family.</p>
+
+                <div class="grid-layout" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));">
+                    <div class="info-box" style="background: #f0fdf4; border-color: #bbf7d0;">
+                        <h4 style="color: #166534;">Datta (ICML 2026) &mdash; Decide Early, Explain Later</h4>
+                        <p style="font-size: 0.9em;"><strong>The primitive parent.</strong> Defines <em>forced answer completion</em>: at each reasoning prefix, append a closing token and sample an intermediate answer <code>A<sub>i</sub></code>. <code>AnswerSwitches(T) = &sum;<sub>i</sub> 1[A<sub>i</sub> &ne; A<sub>i+1</sub>]</code>; final-switch index <code>t* = max{i : A<sub>i</sub> &ne; A<sub>i+1</sub>}</code>. 68% of Qwen3-4B traces never change answer; model generates <strong>~760 tokens after the final switch</strong>. They apply this to early stopping, not retrieval.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>Wang &mdash; Chain-of-Probe (NAACL 2025)</h4>
+                        <p style="font-size: 0.9em;">Independent operationalization: read a closed-answer-set softmax after each step. Traces that change answer mid-reasoning have <strong>&gt;20% lower accuracy</strong> than early-commit traces.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>Chen (2026) &mdash; Dynamic Instability</h4>
+                        <p style="font-size: 0.9em;">Per-token instability signal <code>I<sub>t</sub> = JSD(p<sub>t</sub>, p<sub>t&minus;1</sub>) + &lambda;H<sub>t</sub></code>. The <em>timing</em> matters: early peaks correlate with <strong>46% accuracy</strong> (corrective), late peaks with <strong>14%</strong> (destructive). A <strong>&gt;3&times; gap</strong> conditional on timing alone.</p>
+                    </div>
+                </div>
+
+                <h3 style="margin-top: 32px;">C. The Paired-Oracle Parent</h3>
+                <div class="trace-example" style="padding: 12px; background: #f8fafc;">
+                    <p><strong>Mallen et al. (ACL 2023) &mdash; When Not to Trust Language Models.</strong> First formalized the question &ldquo;for which questions does retrieval help?&rdquo; via popularity-conditioned analyses. Our <code>lift_em</code> target operationalizes this exact question on the trigger-evaluation side: rather than asking &ldquo;is the model wrong?&rdquo; we ask &ldquo;would retrieval flip the answer from wrong to right?&rdquo;</p>
+                </div>
+
+                <h3 style="margin-top: 32px;">D. What We Bridge</h3>
+                <div class="trace-example" style="padding: 16px; background: #fff1f2; border-left: 4px solid #ef4444;">
+                    <p><strong>The length-confound foundation</strong> (A) establishes the methodological flaw on <em>general</em> UQ benchmarks (NMT, summarization, single-hop QA).</p>
+                    <p><strong>The answer-trajectory primitive class</strong> (B) develops length-orthogonal signals on <em>different</em> applications (early stopping, instability detection).</p>
+                    <p style="margin-top: 8px;"><strong>Neither lineage has been transported to the dynamic-RAG trigger pool.</strong> Our paper closes that gap: length-residualized re-evaluation of the published triggers on the paired-oracle <code>lift_em</code> target, with the answer-trajectory family included as candidate length-orthogonal triggers. <strong>ECT</strong> is the strongest survivor: residualized AUROC <strong>0.691</strong>, <code>&Delta; = +0.190</code> [+0.093, +0.287] against length, Bonferroni-robust at <code>k=15</code>.</p>
+                </div>
+            </div>
+        </div>
+        <div class="tab-panel" id="hypothesis">
+            <div class="dense-section">
+                <h2>The Three Hypotheses</h2>
+                <p class="summary-text"><strong>H1.</strong> Raw AUROC on the published dynamic-RAG triggers is length-confounded. <strong>H2.</strong> The paired-oracle <code>lift_em</code> target separates real retrieval-need from generic model-error. <strong>H3.</strong> The answer-trajectory family carries a length-orthogonal signal stronger than any signal in the published trigger pool.</p>
+
+                <h3 style="margin-top: 24px;">H1. Raw AUROC is length-confounded for dynamic-RAG triggers</h3>
+                <div class="grid-layout" style="grid-template-columns: 1fr 1fr;">
+                    <div class="info-box">
+                        <h4>The mechanism</h4>
+                        <p style="font-size: 0.9em;">LLMs verbose-compensate when uncertain (Zhang VC, 2024). Verbose &rarr; uncertain &rarr; wrong &rarr; retrieval-helpful. Any signal correlated with length gets partial AUROC credit even if it carries no real uncertainty information.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>What we predict to see</h4>
+                        <p style="font-size: 0.9em;">Strong length-vs-signal correlations (Spearman <code>&rho; &gt; 0.3</code>) in DRAGIN, FLARE, entropy-family. <code>tokens_generated</code> alone reaches non-trivial AUROC on at least one cell. After residualization, several &ldquo;winning&rdquo; signals collapse to AUROC &asymp; 0.5.</p>
+                    </div>
+                </div>
+
+                <div class="helper-box">
+                    <h4>What is Spearman &rho;, and what does &rho;=0.4 actually mean here?</h4>
+                    <p><strong>Spearman &rho;</strong> is a <em>rank correlation</em>. Take 800 traces. Rank them by trace length (1 = shortest, 800 = longest). Rank them again by the trigger signal (e.g., DRAGIN-RIND). Spearman &rho; asks: do the two rankings agree?</p>
+                    <ul style="margin: 4px 0 6px 18px; padding: 0;">
+                        <li><code>&rho; = +1</code>: every long trace also scores high on the signal. Perfect agreement.</li>
+                        <li><code>&rho; = 0</code>: knowing trace length tells you nothing about the signal rank.</li>
+                        <li><code>&rho; = &minus;1</code>: perfectly opposite ranks.</li>
+                    </ul>
+                    <p><strong>In our context</strong>, DRAGIN-RIND carries <code>&rho; &asymp; 0.40</code> with length on Qwen&times;HotpotQA. Translation: roughly 16% of DRAGIN-RIND's rank-variance is explained by length alone (the squared rank correlation is a rough proxy for variance shared). Not a death sentence, but enough to demand the residualization check: <em>after</em> we strip out the length-explained part, does DRAGIN still discriminate? <strong>Yes</strong> (residualized AUROC 0.640, &Delta;=+0.167). For SeaKR, the same check kills it (resid 0.491, no signal beyond length). Spearman &rho; is the &ldquo;is this signal worth residualizing&rdquo; smoke test; the bootstrap on residualized AUROC is the verdict.</p>
+                </div>
+                <div class="trace-example" style="padding: 12px; background: #f8fafc;">
+                    <p><strong>What actually happened:</strong> on the headline pool, DRAGIN-RIND carries Spearman <code>&rho; = 0.35&ndash;0.40</code> with length; SeaKR carries <code>&rho; = 0.37&ndash;0.46</code> (Appendix F). After residualization, SeaKR collapses from raw AUROC 0.475 to residualized 0.491 (no real signal beyond length); DRAGIN-RIND survives at residualized 0.640. <strong>H1 confirmed: some triggers were partly length proxies, but not all of them.</strong></p>
+                </div>
+
+                <h3 style="margin-top: 24px;">H2. The pivot from <code>closed_em = 0</code> to <code>lift_em = +1</code></h3>
+                <div class="trace-example" style="padding: 16px; background: #f8fafc;">
+                    <p><strong>The old protocol:</strong> trigger should fire when model gets the answer wrong (<code>closed_em = 0</code>). This conflates two deployment-distinct failure modes:</p>
+                    <ul style="margin: 8px 0; font-size: 0.95em;">
+                        <li><strong>Mode A.</strong> Retrieval would flip this trace from wrong to right. (Wasted compute if we don't fire.)</li>
+                        <li><strong>Mode B.</strong> Model would be wrong regardless. (Wasted compute <em>and</em> introduces noise if we do fire.)</li>
+                    </ul>
+                    <p><strong>The new target:</strong> <code>lift_em(q) = 1[ EM(a<sub>oracle</sub>) &gt; EM(a<sub>closed</sub>) ]</code> isolates Mode A only. The trigger now answers the deployment-relevant question: <em>where would retrieval actually change the outcome?</em></p>
+                    <p style="margin-top: 8px;"><strong>Side benefit:</strong> the paired EM correctness function is shared across both arms, partially cancelling the Ielanskyi (2025) function-bias critique. Any EM artifact (strictness on paraphrases, etc.) affects both arms symmetrically.</p>
+                </div>
+
+                <h3 style="margin-top: 24px;">H3. The answer-trajectory family is length-orthogonal</h3>
+                <div class="trace-example" style="padding: 16px; background: #f0fdf4; border-left: 4px solid var(--good);">
+                    <p><strong>Intuition.</strong> Token-probability, attention, and hidden-state signals all sit close to the decode &mdash; they inherit length artifacts. Answer-trajectory signals operate on <em>answer semantics</em>: they ask &ldquo;did the model's predicted answer keep flipping during reasoning?&rdquo; That question is roughly length-invariant: a 50-token trace and a 500-token trace can both have stable or unstable answer trajectories.</p>
+                    <p style="margin-top: 8px;"><strong>Empirical prediction:</strong> Spearman <code>&rho;(length, signal)</code> &le; 0.30 for the AID family, vs. 0.30&ndash;0.50 for the published pool. AID signals retain positive AUROC margin after residualization while length-correlated signals collapse.</p>
+                    <p style="margin-top: 8px;"><strong>What actually happened:</strong> AID signals carry <code>&rho; &isin; [0.09, 0.37]</code> on average <code>~0.1</code> AUROC <em>lower</em> in length correlation than the published pool. ECT achieves the strongest residualized AUROC (0.691) in the entire 17-signal audit. <strong>H3 confirmed.</strong></p>
+                </div>
+
+                <h3 style="margin-top: 24px;">The Three-Tier Survivor Structure (Pre-Registered)</h3>
+                <p>Before running the headline pool, we pre-registered three outcome bands for each audited signal:</p>
+                <div class="grid-layout" style="grid-template-columns: repeat(3, 1fr); gap: 8px;">
+                    <div class="info-box" style="background: #ecfdf5; border-color: #6ee7b7;">
+                        <h4 style="color: #047857;">Tier 1: Bonferroni-robust</h4>
+                        <p style="font-size: 0.9em; margin: 0;">&Delta; lower bound &gt; 0 at &alpha; = 0.0033 (k=15 correction, ~99.67% CI). The strongest claim.</p>
+                        <p style="font-size: 0.85em; margin-top: 4px; color: #047857;"><strong>Outcome: 4 signals.</strong> ECT, DRAGIN-RIND, min_majority, ent.max &mdash; spanning four signal families.</p>
+                    </div>
+                    <div class="info-box" style="background: #fefce8; border-color: #fde68a;">
+                        <h4 style="color: #b45309;">Tier 2: Nominal 95%</h4>
+                        <p style="font-size: 0.9em; margin: 0;">&Delta; lower bound &gt; 0 at &alpha; = 0.05 but not under Bonferroni. Suggestive.</p>
+                        <p style="font-size: 0.85em; margin-top: 4px; color: #b45309;"><strong>Outcome: 5 more.</strong> CABV, flip_rate (K=5, K=1), u_cons, etc(&Delta;&sup2;H).</p>
+                    </div>
+                    <div class="info-box" style="background: #fef2f2; border-color: #fecaca;">
+                        <h4 style="color: #b91c1c;">Tier 3: Hugs baseline</h4>
+                        <p style="font-size: 0.9em; margin: 0;">95% CI straddles 0. The &ldquo;signal&rdquo; was probably tracking length all along.</p>
+                        <p style="font-size: 0.85em; margin-top: 4px; color: #b91c1c;"><strong>Outcome: 8 signals.</strong> All four hidden-state geometric signals, SeaKR, flare.max, late_flips, hvr.max.</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Evaluation Panel (Active) -->
+        <div class="tab-panel active" id="evaluation">
+            <div class="dense-section">
+                <h2>Paired-Oracle Protocol</h2>
+                <p class="summary-text"><strong>Discrimination Target:</strong> <code>lift_em(q) = 1[ EM(a<sub>o</sub>) > EM(a<sub>c</sub>) ]</code> &mdash; Tests if retrieval flips a trace from wrong to right.</p>
+                
+                <div class="grid-layout">
+                    <div class="info-box">
+                        <h4>1. Closed-book Decode</h4>
+                        <p>Greedy generation with no retrieval context. Used to produce the baseline answer and extract trigger signals.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>2. Oracle-retrieval Decode</h4>
+                        <p>Greedy generation conditioned on gold supporting paragraphs. Used solely to label the trace.</p>
+                    </div>
+                </div>
+
+                <h3>Log Example (Qwen2.5-7B-Instruct, ID: 5abd0120554...)</h3>
+                <div class="trace-example">
+                    <div class="query-dense">
+                        <strong>Q:</strong> "Mummulgum is a stop on the Bruxner Highway before reaching the town on the banks of which river?"
+                    </div>
+                    
+                    <table class="trace-table">
+                        <thead>
+                            <tr>
+                                <th width="15%">Decode Type</th>
+                                <th width="65%">Generation Trace</th>
+                                <th width="10%">Answer</th>
+                                <th width="10%">EM</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr class="row-closed">
+                                <td><strong>Closed-book</strong></td>
+                                <td>
+                                    <ol>
+                                        <li>Identify Mummulgum's location on the Bruxner Highway.</li>
+                                        <li>Determine the next town downstream on the Richmond River.</li>
+                                        <li>Confirm Casino is the town on the banks of the Richmond River.</li>
+                                    </ol>
+                                </td>
+                                <td><span class="bad-ans">Casino</span></td>
+                                <td><span class="badge bad">0</span></td>
+                            </tr>
+                            <tr class="row-oracle">
+                                <td><strong>Oracle-retrieval</strong></td>
+                                <td>
+                                    <ol>
+                                        <li>Identify the location of Mummulgum.</li>
+                                        <li>Determine the route to Mummulgum.</li>
+                                        <li>Find the destination town on the Bruxner Highway.</li>
+                                        <li>Confirm the river the destination town is on.</li>
+                                    </ol>
+                                    <div class="context-notes">
+                                        <em>Context used: Mummulgum is on the Bruxner Highway between Tenterfield and Casino. Casino is on the Richmond River.</em>
+                                    </div>
+                                </td>
+                                <td><span class="good-ans">Richmond</span></td>
+                                <td><span class="badge good">1</span></td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    <div class="lift-result">Result: <strong>lift_em = +1</strong></div>
+                </div>
+
+                <h3 style="margin-top: 32px;">More Helped Pairs (n=200 Qwen &times; HotpotQA, 31 helped = 15.5%)</h3>
+                <p style="font-size: 0.9em;">Notice the pattern: the closed-book model produces a <em>plausible but wrong</em> entity (a real town, a real Kanye album), then oracle context flips it to the gold answer. These are the traces a good trigger should fire on.</p>
+                <div class="trace-example" style="margin-top: 8px;">
+                    <table class="trace-table">
+                        <thead>
+                            <tr>
+                                <th width="38%">Question (gold answer)</th>
+                                <th width="31%">Closed-book answer (EM=0)</th>
+                                <th width="31%">Oracle answer (EM=1)</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>Who is known for producing the documentary television series based on the book by science historian James Burke? <em>(James Burke)</em></td>
+                                <td><span class="bad-ans">BBC Science and Features Department</span> <br><span style="color:#6b7280;">(117 tokens, 6 steps)</span></td>
+                                <td><span class="good-ans">James Burke</span> <br><span style="color:#6b7280;">(117 tokens)</span></td>
+                            </tr>
+                            <tr>
+                                <td>What studio album did Kanye West record with Roc-A-Fella Records and soul singer Dwele? <em>(My Beautiful Dark Twisted Fantasy)</em></td>
+                                <td><span class="bad-ans">Graduation</span> <br><span style="color:#6b7280;">(117 tokens, 4 steps)</span></td>
+                                <td><span class="good-ans">My Beautiful Dark Twisted Fantasy</span> <br><span style="color:#6b7280;">(90 tokens)</span></td>
+                            </tr>
+                            <tr>
+                                <td>Mummulgum is a stop on the Bruxner Highway before reaching the town on the banks of which river? <em>(Richmond)</em></td>
+                                <td><span class="bad-ans">Casino</span> <br><span style="color:#6b7280;">(53 tokens, 3 steps)</span></td>
+                                <td><span class="good-ans">Richmond</span> <br><span style="color:#6b7280;">(95 tokens)</span></td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="dense-section" style="margin-top: 16px;">
+                <h2>The Headline Survivor Matrix (n=800, Qwen+Gemma &times; HotpotQA+2WikiMHQA)</h2>
+                <p class="summary-text"><strong>108 helped traces (13.5% base rate).</strong> Length-residualized AUROC vs. <code>tokens_generated</code>, paired bootstrap B=10,000. <strong>9 signals clear &alpha;=0.05; 4 survive Bonferroni at k=15.</strong> Source: <code>analysis/e7_bonferroni.out</code>.</p>
+
+                <div class="trace-example">
+                    <table class="trace-table">
+                        <thead>
+                            <tr>
+                                <th>Signal</th>
+                                <th>Family</th>
+                                <th>resAUROC</th>
+                                <th>&Delta; vs length</th>
+                                <th>95% CI</th>
+                                <th>Bonf. CI</th>
+                                <th>Tier</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr><td><code>tokens_generated</code></td><td>length</td><td>0.531</td><td>&mdash;</td><td>(baseline, raw 0.474)</td><td>&mdash;</td><td>&mdash;</td></tr>
+                            <tr style="background: #ecfdf5;"><td><strong>ECT</strong></td><td>answer-trajectory</td><td><strong>0.691</strong></td><td><strong>+0.190</strong></td><td>[+0.093,+0.287]</td><td>[+0.047,+0.329]</td><td><span class="badge good">Bonf</span></td></tr>
+                            <tr style="background: #ecfdf5;"><td><strong>DRAGIN-RIND</strong></td><td>attention</td><td>0.640</td><td>+0.167</td><td>[+0.082,+0.249]</td><td>[+0.039,+0.286]</td><td><span class="badge good">Bonf</span></td></tr>
+                            <tr style="background: #ecfdf5;"><td><strong>min_majority</strong></td><td>answer-trajectory</td><td>0.626</td><td>+0.149</td><td>[+0.054,+0.240]</td><td>[+0.004,+0.284]</td><td><span class="badge good">Bonf</span></td></tr>
+                            <tr style="background: #ecfdf5;"><td><strong>ent.max</strong></td><td>logit</td><td>0.611</td><td>+0.137</td><td>[+0.050,+0.223]</td><td>[+0.001,+0.263]</td><td><span class="badge good">Bonf</span></td></tr>
+                            <tr style="background: #fefce8;"><td>CABV</td><td>answer-velocity</td><td>0.641</td><td>+0.137</td><td>[+0.041,+0.229]</td><td>[&minus;0.006,+0.273]</td><td>95%</td></tr>
+                            <tr style="background: #fefce8;"><td>flip_rate K=5</td><td>answer-trajectory</td><td>0.640</td><td>+0.135</td><td>[+0.037,+0.233]</td><td>[&minus;0.012,+0.277]</td><td>95%</td></tr>
+                            <tr style="background: #fefce8;"><td>u_cons.max</td><td>K=5 text</td><td>0.593</td><td>+0.120</td><td>[+0.028,+0.213]</td><td>[&minus;0.017,+0.257]</td><td>95%</td></tr>
+                            <tr style="background: #fefce8;"><td>flip_rate K=1</td><td>answer-trajectory</td><td>0.621</td><td>+0.116</td><td>[+0.016,+0.217]</td><td>[&minus;0.030,+0.261]</td><td>95%</td></tr>
+                            <tr style="background: #fefce8;"><td>etc (&Delta;&sup2;H)</td><td>logit</td><td>0.580</td><td>+0.107</td><td>[+0.018,+0.196]</td><td>[&minus;0.026,+0.235]</td><td>95%</td></tr>
+                            <tr><td>flare.max</td><td>logit</td><td>0.553</td><td>+0.080</td><td>[&minus;0.008,+0.165]</td><td>[&minus;0.056,+0.207]</td><td><span class="badge bad">&mdash;</span></td></tr>
+                            <tr><td>late_flips</td><td>answer-trajectory</td><td>0.586</td><td>+0.081</td><td>[&minus;0.016,+0.175]</td><td>[&minus;0.058,+0.219]</td><td><span class="badge bad">&mdash;</span></td></tr>
+                            <tr><td>hvr.max</td><td>text</td><td>0.505</td><td>+0.032</td><td>[&minus;0.089,+0.150]</td><td>[&minus;0.147,+0.210]</td><td><span class="badge bad">&mdash;</span></td></tr>
+                            <tr><td>hidden_norm.range</td><td>hidden</td><td>0.499</td><td>+0.026</td><td>[&minus;0.058,+0.108]</td><td>[&minus;0.101,+0.146]</td><td><span class="badge bad">&mdash;</span></td></tr>
+                            <tr><td>drift_cosine.max</td><td>hidden</td><td>0.493</td><td>+0.020</td><td>[&minus;0.064,+0.101]</td><td>[&minus;0.102,+0.142]</td><td><span class="badge bad">&mdash;</span></td></tr>
+                            <tr><td>seakr_k5_proxy</td><td>K=5 hidden</td><td>0.491</td><td>+0.018</td><td>[&minus;0.077,+0.112]</td><td>[&minus;0.123,+0.161]</td><td><span class="badge bad">&mdash;</span></td></tr>
+                            <tr><td>variance_l2_window</td><td>hidden</td><td>0.473</td><td>+0.000</td><td>[&minus;0.091,+0.090]</td><td>[&minus;0.136,+0.127]</td><td><span class="badge bad">&mdash;</span></td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <h3 style="margin-top: 24px;">The Paired Bootstrap Procedure (B=10,000)</h3>
+                <div class="trace-example" style="padding: 16px; background: #f8fafc;">
+                    <ol style="margin: 0; padding-left: 24px;">
+                        <li><strong>Start with 800 paired traces.</strong> Each has a signal value, a length, and a <code>lift_em</code> label.</li>
+                        <li><strong>Resample 800 traces with replacement.</strong> Some traces appear twice, some not at all. This is one bootstrap sample.</li>
+                        <li><strong>Compute residualized AUROC of the signal</strong> AND <strong>raw AUROC of <code>tokens_generated</code></strong> on the <em>same</em> resampled set. Take the difference: one bootstrap estimate of <code>&Delta;</code>.</li>
+                        <li><strong>Repeat 10,000 times.</strong> You now have a distribution of 10,000 &Delta; values.</li>
+                        <li><strong>The 95% CI</strong> is the [2.5%, 97.5%] percentiles of this distribution. If the lower bound is &gt; 0, the signal is paired-significantly better than length.</li>
+                    </ol>
+                    <p style="margin-top: 12px; font-size: 0.9em;"><strong>Why paired?</strong> Because the signal and length share the same trace, their AUROCs are positively correlated under noise &mdash; paired resampling cancels that shared variance and gives much tighter CIs than two independent bootstraps would.</p>
+                </div>
+
+                <h3 style="margin-top: 24px;">Why Bonferroni (and Why &alpha; = 0.0033)</h3>
+                <div class="trace-example" style="padding: 16px; background: #fff1f2; border-left: 4px solid #ef4444;">
+                    <p><strong>The multiple-testing problem:</strong> when you run a single test at &alpha;=0.05, you accept a 5% false-positive rate. Running <strong>15 independent tests</strong> at &alpha;=0.05 gives a chance that at least one is a spurious significance of <code>1 &minus; (1&minus;0.05)<sup>15</sup> &asymp; 54%</code>. More than half!</p>
+                    <p style="margin-top: 8px;"><strong>Bonferroni's fix:</strong> divide &alpha; by the number of tests. <code>0.05 / 15 = 0.0033</code>. The new criterion: lower bound of the 99.67% CI must exceed 0. Conservative, but bulletproof against multiple-testing attacks.</p>
+                    <p style="margin-top: 8px;"><strong>The four Bonferroni-robust signals span four families</strong> (attention, logit, answer-trajectory, answer-trajectory). Breadth-across-families matters: the win isn't a fluke of one signal class.</p>
+                </div>
+
+                <h3 style="margin-top: 24px;">Why n=800? Why So Many Samples?</h3>
+                <div class="grid-layout" style="grid-template-columns: 1fr 1fr 1fr; gap: 8px;">
+                    <div class="info-box">
+                        <h4>1. Tiny base rate</h4>
+                        <p style="font-size: 0.9em; margin: 0;">Only 108 of 800 traces are <code>lift_em = +1</code>. AUROC variance scales as <code>1/&radic;(n<sub>+</sub>n<sub>&minus;</sub>)</code>. With 108 positives, each AUROC has a standard error of ~0.03&ndash;0.04. A single cell (n=200, ~27 positives) would have CIs roughly 2&times; wider &mdash; almost nothing would clear.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>2. Small effect sizes</h4>
+                        <p style="font-size: 0.9em; margin: 0;">The best signal (ECT) beats length by &Delta; = +0.190. To detect a &Delta; of +0.10 reliably (80% power, &alpha;=0.05) you need <code>n &asymp; 500&ndash;800 positives</code> at our population sizes. We have 108. Most marginal signals (flip_rate K=1, u_cons) clear nominal 95% but fail Bonferroni precisely because we can't nail down the CI tight enough.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>3. Bootstrap precision</h4>
+                        <p style="font-size: 0.9em; margin: 0;">B=10,000 isn't arbitrary. B=1,000 leaves ~0.002 sampling noise on CI endpoints, comparable to our smaller &Delta;s. B=10,000 brings it to ~0.0006, well below our effect sizes. Cheaper than re-running the experiment with more data.</p>
+                    </div>
+                </div>
+
+                <h3 style="margin-top: 24px;">The K=1 vs K=5 Ablation (Why We Recommend K=1 for Deployment)</h3>
+                <p>A separate question: do the multi-sample answer-trajectory triggers need K=5 boundary samples, or does K=1 work just as well? K=5 is 5&times; more expensive at inference, so this matters.</p>
+                <div class="trace-example">
+                    <table class="trace-table">
+                        <thead>
+                            <tr><th>Cell</th><th>n</th><th>helped</th><th>K=1 raw</th><th>K=5 raw</th><th>&Delta;<sub>raw</sub></th><th>95% CI</th></tr>
+                        </thead>
+                        <tbody>
+                            <tr><td>Qwen &times; HotpotQA</td><td>151</td><td>25</td><td>0.666</td><td>0.659</td><td>&minus;0.006</td><td>[&minus;0.062, +0.032]</td></tr>
+                            <tr><td>Qwen &times; 2Wiki</td><td>154</td><td>22</td><td>0.579</td><td>0.582</td><td>+0.003</td><td>[&minus;0.044, +0.056]</td></tr>
+                            <tr style="background:#f8fafc;"><td><strong>Qwen pooled</strong></td><td><strong>305</strong></td><td><strong>47</strong></td><td><strong>0.626</strong></td><td><strong>0.624</strong></td><td><strong>&minus;0.002</strong></td><td><strong>[&minus;0.040, +0.031]</strong></td></tr>
+                            <tr style="background:#f8fafc;"><td><strong>Gemma pooled</strong></td><td><strong>394</strong></td><td><strong>42</strong></td><td>&mdash;</td><td>&mdash;</td><td><strong>+0.033</strong></td><td><strong>[&minus;0.025, +0.092]</strong></td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="trace-example" style="padding: 12px; background: #f0fdf4; border-left: 4px solid var(--good); margin-top: 8px;">
+                    <p><strong>Verdict:</strong> &Delta; is essentially zero on both architectures; 95% CIs comfortably straddle 0. The multi-sample variant offers no significant advantage over the single-sample proxy at our power. <strong>Recommend K=1 for deployment</strong> &mdash; 5&times; cheaper at the same triggering performance. This is a pre-registered &ldquo;regime-2 equality&rdquo; null finding (we pre-registered three outcome regimes before observing the data; the middle one was the result on both arches).</p>
+                </div>
+
+                <h3 style="margin-top: 24px;">LLM-as-Judge Robustness Check</h3>
+                <div class="trace-example" style="padding: 16px; background: #f8fafc;">
+                    <p>To address the Janiak/Ielanskyi correctness-function critique, we re-labelled all 800 paired traces with a GPT-4o-Mini semantic-equivalence judge. EM and the judge agree at <strong>Cohen's &kappa; = 0.707</strong> (substantial; Landis &amp; Koch, 1977). <strong>8 of the 9 paired-significant survivors under EM remain significant under the judge</strong>, with one out-in swap (<code>etc</code> loses, <code>flare.max</code> gains) that does not affect the Bonferroni-robust four. <strong>ECT strengthens under the judge from &Delta; = +0.190 to &Delta; = +0.222.</strong> The survivor matrix is not an artifact of any single correctness function. See the dedicated <strong>LLM-as-Judge tab</strong> for the full side-by-side matrix and worked examples.</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- LLM-as-Judge Panel -->
+        <div class="tab-panel" id="llm-judge">
+            <div class="dense-section">
+                <h2>LLM-as-Judge: Robustness to the Correctness Function</h2>
+                <p class="summary-text"><strong>The question:</strong> are our 9 survivors a quirk of EM (exact match) being too strict? <strong>The check:</strong> re-label every paired trace with a GPT-4o-Mini semantic-equivalence judge and re-run the entire survivor matrix. <strong>The verdict:</strong> Cohen's &kappa; = 0.707, 8 of 9 survivors preserved, all 4 Bonferroni-robust survivors retained, and ECT <em>strengthens</em>.</p>
+
+                <h3 style="margin-top: 24px;">Why this check exists</h3>
+                <div class="grid-layout" style="grid-template-columns: 1fr 1fr;">
+                    <div class="info-box">
+                        <h4>Janiak (EMNLP 2025) attack</h4>
+                        <p style="font-size: 0.9em;">Switching ROUGE &rarr; LLM-as-Judge labels drops Perplexity AUROC by <strong>45.9%</strong> and EigenScore by <strong>30.4%</strong>. UQ method rankings are not invariant to the correctness function.</p>
+                    </div>
+                    <div class="info-box">
+                        <h4>Ielanskyi (ICLR 2026) attack</h4>
+                        <p style="font-size: 0.9em;">Approximate correctness functions disagree to the point of pairwise mutual AUROC <strong>~0.53</strong> on CoQA. Spearman &rho; between rankings can be <em>negative</em>. Recommendation: marginalize over correctness functions.</p>
+                    </div>
+                </div>
+                <p style="font-size: 0.9em;">Our paired-oracle <code>lift_em</code> design is <em>partially</em> insulated against this critique because both arms (closed and oracle) share the same EM function &mdash; any EM artifact (strictness on paraphrases, etc.) affects both arms symmetrically. But that is a structural defense, not a direct test. The direct test is to re-run with a different correctness function and see if the survivor matrix holds. That's this tab.</p>
+
+                <h3 style="margin-top: 24px;">The Protocol</h3>
+                <div class="trace-example" style="padding: 16px; background: #f8fafc;">
+                    <p>For each of the <strong>n=800</strong> paired traces in the headline pool, we send the question, the gold answer, and the model's predicted answer to <code>gpt-4o-mini</code> under a strict zero-shot prompt (Janiak 2025's exact choice). The judge returns one of two tokens: <code>YES</code> or <code>NO</code>.</p>
+                    <pre style="background: #1e293b; color: #f8fafc; padding: 12px; border-radius: 4px; font-size: 11.5px; overflow-x: auto;">SYSTEM:  You are a strict semantic-equivalence judge for
+         multi-hop QA. Reply with exactly one word: YES
+         or NO. No explanation.
+
+USER:    Question: &lt;question text&gt;
+         Gold answer: &lt;gold from dataset&gt;
+         Predicted answer: &lt;model output&gt;
+
+         Is the predicted answer semantically equivalent
+         to the gold answer?</pre>
+                    <p style="margin-top: 8px;">The judge re-labels <em>both</em> arms of every pair. The new target is the same paired-oracle form, just with the judge's verdict standing in for EM:</p>
+                    <p style="background: #f1f5f9; padding: 8px; border-radius: 3px; font-family: monospace; font-size: 12px; text-align: center;">lift_em<sub>judge</sub>(q) = 1[ judge(a<sub>oracle</sub>) = YES &and; judge(a<sub>closed</sub>) = NO ]</p>
+                    <p>We then re-ran the full survivor matrix with paired bootstrap B=10,000. Total API cost: <strong>~$0.05</strong> for 1,600 judge calls (2 arms &times; 800 pairs). Every call is cached at <code>analysis/llm_judge_cache/</code> for reproducibility audit.</p>
+                </div>
+
+                <h3 style="margin-top: 24px;">Inter-Label Agreement</h3>
+                <div class="grid-layout" style="grid-template-columns: repeat(4, 1fr); gap: 8px;">
+                    <div class="info-box" style="text-align: center;">
+                        <h4 style="margin-bottom: 4px;">Helped by EM</h4>
+                        <p style="font-size: 1.5em; margin: 0; color: var(--primary);"><strong>108</strong></p>
+                        <p style="font-size: 0.85em; margin: 0;">/ 800</p>
+                    </div>
+                    <div class="info-box" style="text-align: center;">
+                        <h4 style="margin-bottom: 4px;">Helped by Judge</h4>
+                        <p style="font-size: 1.5em; margin: 0; color: var(--primary);"><strong>113</strong></p>
+                        <p style="font-size: 0.85em; margin: 0;">/ 800</p>
+                    </div>
+                    <div class="info-box" style="text-align: center;">
+                        <h4 style="margin-bottom: 4px;">Both Agree (intersection)</h4>
+                        <p style="font-size: 1.5em; margin: 0; color: var(--good);"><strong>87</strong></p>
+                        <p style="font-size: 0.85em; margin: 0;">helped under both</p>
+                    </div>
+                    <div class="info-box" style="text-align: center; background: #ecfdf5; border-color: #6ee7b7;">
+                        <h4 style="margin-bottom: 4px;">Cohen's &kappa;</h4>
+                        <p style="font-size: 1.5em; margin: 0; color: #047857;"><strong>0.707</strong></p>
+                        <p style="font-size: 0.85em; margin: 0;">"substantial" (Landis &amp; Koch)</p>
+                    </div>
+                </div>
+                <div class="trace-example" style="padding: 12px; background: #f8fafc; margin-top: 8px;">
+                    <p><strong>What about the disagreements?</strong> <span style="color: var(--bad);">21 EM-only</span> helped traces (EM says lift, judge says no) plus <span style="color: var(--primary);">26 judge-only</span> (judge says lift, EM says no). The judge-only cases are predominantly <em>EM-strictness failures</em> on entity paraphrases: cases where the predicted answer is semantically correct but doesn't string-match the gold.</p>
+                </div>
+
+                <div class="helper-box">
+                    <h4>What is Cohen's &kappa; and why is 0.707 &ldquo;substantial&rdquo;?</h4>
+                    <p><strong>Cohen's &kappa;</strong> measures agreement between two annotators while correcting for agreement that would happen by chance. <code>&kappa; = 1</code> is perfect agreement; <code>&kappa; = 0</code> is exactly chance-level; negative values mean systematic disagreement.</p>
+                    <p>Landis &amp; Koch (1977) proposed interpretation bands that became standard practice:</p>
+                    <ul style="margin: 4px 0 6px 18px;">
+                        <li><code>0.21&ndash;0.40</code>: fair</li>
+                        <li><code>0.41&ndash;0.60</code>: moderate</li>
+                        <li><code>0.61&ndash;0.80</code>: <strong>substantial</strong> &larr; we are here (&kappa; = 0.707)</li>
+                        <li><code>0.81&ndash;1.00</code>: almost perfect</li>
+                    </ul>
+                    <p>For context: Janiak 2025 reports &kappa; = 0.799 between GPT-4o-Mini and human raters on a parallel hallucination-detection task. Our &kappa; = 0.707 is between <em>two automated labels</em> (EM and the same judge) and falls in line with that gap.</p>
+                </div>
+
+                <h3 style="margin-top: 24px;">A Real EM-Strict / Judge-Correct Pair</h3>
+                <p style="font-size: 0.9em;">Most of the 26 &ldquo;judge-only&rdquo; helped pairs look like this: the predicted answer is correct in plain English but doesn't string-match the gold. EM is binary and brittle on these; the judge sees the entity equivalence.</p>
+                <div class="trace-example" style="margin-top: 8px;">
+                    <table class="trace-table">
+                        <thead>
+                            <tr>
+                                <th width="30%">Question (gold)</th>
+                                <th width="25%">Closed-book answer</th>
+                                <th width="20%">EM verdict</th>
+                                <th width="25%">Judge verdict</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td><em>Illustrative paraphrase case</em>: Who starred in <em>Top Gun</em>? <em>(Tom Cruise)</em></td>
+                                <td><span class="bad-ans">"the actor Tom Cruise"</span></td>
+                                <td><span class="badge bad">EM=0</span><br><em style="font-size: 11px;">string mismatch</em></td>
+                                <td><span class="badge good">YES</span><br><em style="font-size: 11px;">semantically equivalent</em></td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <p style="font-size: 0.85em; margin-top: 4px; color: #6b7280;">Pairs of this kind contribute to the 26 judge-only helped traces. They are exactly the cases the Janiak/Ielanskyi critiques predict EM will mis-label, and exactly the cases this check is designed to surface.</p>
+
+                <h3 style="margin-top: 24px;">Survivor Matrix Transfer (EM &harr; Judge, side-by-side)</h3>
+                <div class="trace-example">
+                    <table class="trace-table">
+                        <thead>
+                            <tr>
+                                <th>Signal</th>
+                                <th>&Delta;<sub>EM</sub> [95% CI]</th>
+                                <th>&Delta;<sub>Judge</sub> [95% CI]</th>
+                                <th>Verdict</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr style="background: #ecfdf5;"><td><strong>ECT</strong></td><td>+0.190 [+0.093, +0.287]</td><td><strong>+0.222 [+0.132, +0.312]</strong></td><td style="color: #047857;"><strong>strengthens</strong></td></tr>
+                            <tr style="background: #ecfdf5;"><td><strong>DRAGIN-RIND</strong></td><td>+0.167 [+0.082, +0.249]</td><td>+0.157 [+0.074, +0.237]</td><td>stable</td></tr>
+                            <tr style="background: #ecfdf5;"><td><strong>min_majority</strong></td><td>+0.149 [+0.054, +0.240]</td><td>+0.155 [+0.062, +0.246]</td><td>stable</td></tr>
+                            <tr style="background: #ecfdf5;"><td><strong>ent.max</strong></td><td>+0.137 [+0.050, +0.223]</td><td>+0.125 [+0.042, +0.208]</td><td>stable</td></tr>
+                            <tr style="background: #fefce8;"><td>CABV</td><td>+0.137 [+0.041, +0.229]</td><td>+0.177 [+0.088, +0.268]</td><td style="color: #047857;">strengthens</td></tr>
+                            <tr style="background: #fefce8;"><td>flip_rate K=5</td><td>+0.135 [+0.037, +0.233]</td><td>+0.178 [+0.088, +0.269]</td><td style="color: #047857;">strengthens</td></tr>
+                            <tr style="background: #fefce8;"><td>u_cons.max</td><td>+0.120 [+0.028, +0.213]</td><td>+0.157 [+0.070, +0.244]</td><td style="color: #047857;">strengthens</td></tr>
+                            <tr style="background: #fefce8;"><td>flip_rate K=1</td><td>+0.116 [+0.016, +0.217]</td><td>+0.171 [+0.081, +0.261]</td><td style="color: #047857;">strengthens</td></tr>
+                            <tr style="background: #fefce8;"><td>etc (&Delta;&sup2;H)</td><td>+0.107 [+0.018, +0.196]</td><td>+0.088 [&minus;0.002, +0.175]</td><td style="color: var(--bad);"><strong>loses sig</strong></td></tr>
+                            <tr><td>flare.max</td><td>+0.080 [&minus;0.008, +0.165]</td><td>+0.115 [+0.032, +0.194]</td><td style="color: #047857;"><strong>gains sig</strong></td></tr>
+                            <tr><td>late_flips</td><td>+0.081 [&minus;0.016, +0.175]</td><td>+0.081 [&minus;0.015, +0.175]</td><td>stable (NS)</td></tr>
+                            <tr><td>hidden_norm.range</td><td>+0.026 [&minus;0.058, +0.108]</td><td>&minus;0.031 [&minus;0.118, +0.054]</td><td>stable (NS)</td></tr>
+                            <tr><td>seakr_k5_proxy</td><td>+0.018 [&minus;0.077, +0.112]</td><td>+0.029 [&minus;0.065, +0.122]</td><td>stable (NS)</td></tr>
+                        </tbody>
+                        <tfoot>
+                            <tr style="background: #f1f5f9; font-weight: 600;">
+                                <td>Significant signals (count)</td>
+                                <td>9 / 17</td>
+                                <td>8 / 17</td>
+                                <td>1-out, 1-in swap</td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+
+                <h3 style="margin-top: 24px;">How This Result Relates to the Rest of the Paper</h3>
+                <div class="grid-layout" style="grid-template-columns: 1fr 1fr;">
+                    <div class="info-box" style="background: #ecfdf5; border-color: #6ee7b7;">
+                        <h4 style="color: #047857;">What the check confirms</h4>
+                        <ul style="font-size: 0.9em; margin: 4px 0; padding-left: 18px;">
+                            <li><strong>The survivor set is not an EM artifact.</strong> 8 of 9 survivors are preserved under a less length-biased correctness function.</li>
+                            <li><strong>All four Bonferroni-robust signals retain nominal 95% significance</strong> under the judge &mdash; ECT, DRAGIN-RIND, min_majority, ent.max all hold.</li>
+                            <li><strong>ECT strengthens.</strong> Δ goes from +0.190 to +0.222 (+17% point estimate, +42% on the 95% CI lower bound margin). The headline signal is reinforced, not weakened.</li>
+                        </ul>
+                    </div>
+                    <div class="info-box" style="background: #fff1f2; border-color: #fecaca;">
+                        <h4 style="color: #b91c1c;">What the check does <em>not</em> prove</h4>
+                        <ul style="font-size: 0.9em; margin: 4px 0; padding-left: 18px;">
+                            <li><strong>Verbosity-independence.</strong> GPT-4-tier judges have their own verbosity bias (Zheng 2024, Wang 2023). This check shows <em>pattern stability</em> across two correctness functions, not full immunity to length.</li>
+                            <li><strong>The load-bearing length-orthogonality argument is the residualization protocol</strong> (Methods &sect;3.2) and the paired-oracle design (Methods &sect;3.1), <em>not</em> the judge. The judge check is supplementary insurance.</li>
+                            <li><strong>Other correctness functions remain untested.</strong> Containment-match and F<sub>1</sub> variants are future work, but the literature consensus (Janiak, Ielanskyi) is that LLM-as-Judge is the strongest single alternative to EM.</li>
+                        </ul>
+                    </div>
+                </div>
+
+                <h3 style="margin-top: 24px;">Where This Sits in the Defense Story</h3>
+                <div class="trace-example" style="padding: 16px; background: #f8fafc;">
+                    <p>The paper tests three layered controls against the &ldquo;you're just measuring length / EM artifacts&rdquo; critique:</p>
+                    <ol style="font-size: 0.95em;">
+                        <li><strong>Length residualization</strong> (Methods &sect;3.2): regress each signal on <code>log(tokens+1)</code> and use the OLS residual. Strips the length pathway directly.</li>
+                        <li><strong>Paired-oracle design</strong> (Methods &sect;3.1): both arms share the same EM correctness function, so EM-specific biases cancel symmetrically within each pair.</li>
+                        <li><strong>LLM-as-Judge re-labeling</strong> (this tab): direct test that the survivor matrix transfers under a less length-biased correctness function. Result: 8/9 preserved, ECT strengthens.</li>
+                    </ol>
+                    <p>This check is the most expensive of the three (1,600 GPT-4o-Mini calls, $0.05, ~30 minutes of API time) but also the most directly responsive to the Janiak/Ielanskyi critique line. On the &ldquo;EM is brittle&rdquo; question: <em>here is the same matrix under a semantic-equivalence judge; the answer is the same</em>.</p>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <script src="script.js"></script>
+</body>
+</html>

@@ -1,0 +1,44 @@
+# Secrets & local config (never commit)
+.env
+.env.*
+secrets/*
+!secrets/*.example
+
+# Python & tooling caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.venv/
+condaenv.*.requirements.txt
+
+# OS / editor
+.DS_Store
+*.swp
+.vscode/
+.idea/
+
+# Heavy local models, datasets, judge caches, logs, and raw trace JSONLs
+models/
+data/
+analysis/llm_judge_cache/
+analysis/*.log
+runs/
+
+# LaTeX build intermediates inside paper/ (keep analysis/*.out!)
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.log
+paper/*.out
+paper/*.synctex.gz
+paper/*.toc

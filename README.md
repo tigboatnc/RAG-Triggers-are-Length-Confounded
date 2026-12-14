@@ -1,7 +1,7 @@
 # Length Is the Floor (May 2026 Study + December 2026 Post-Mortem)
 
 > **Archival Notice (December 2026)**  
-> **Original study executed in May 2026** ([paper](paper/main-render.pdf), [interactive May 2026 explainer](website/index.html)).  
+> **Original study executed in May 2026** ([paper](paper/main-render.pdf), [live interactive explainer](https://tigboatnc.github.io/RAG-Triggers-are-Length-Confounded/), [source](website/index.html)).  
 > **Archival Post-Mortem & Literature Outlook conducted in December 2026 using frontier LLMs**, combining a first-principles audit of the manuscript, decoding pipeline, math, logs, and judge cache with a 176-paper OpenAlex + arXiv sweep covering May–December 2026.
 >
 > **Bottom line:** The published numbers match the experiment logs faithfully, and a narrow within-model signal survives length control on Qwen2.5-7B. However, the headline thesis (*"four length-residualized triggers from three families predict retrieval helpfulness, led by FCT"*) does **not** hold as stated—due to a distractor-filtering prompt inversion, cross-architecture Simpson's-paradox pooling, an undisclosed post-hoc model drop, a non-online `9.4×–22.0×` flagship metric, and subtle LLM harness bugs (`bf16` attention kernel mismatch, missing `<turn|>` stop tokens, and regex boundary splits). The code, paper, and interactive explorer are preserved cleanly here so practitioners can learn directly from those failure modes and see how the field moved on by late 2026.
@@ -26,7 +26,7 @@ The original project audited **16 training-free dynamic-RAG retrieval triggers a
 | [`figs/`](figs/) | Headline survivor forest plot ([`survivor_forest.png`](figs/survivor_forest.png), [`survivor_forest.pdf`](figs/survivor_forest.pdf)) |
 | [`docs/`](docs/) | [December 2026 Literature Outlook](docs/LITERATURE_OUTLOOK_DEC2026.md) and captured environment lockfile ([`env_lockfile.txt`](docs/env_lockfile.txt)) |
 
-Raw multi-GB trace JSONLs (`runs/`) are excluded from this repository; pre-computed `.out` and `.json` audit outputs live directly in [`analysis/`](analysis/). To browse the interactive explainer locally, open [`website/index.html`](website/index.html) directly in a browser or serve it with:
+Raw multi-GB trace JSONLs (`runs/`) are excluded from this repository; pre-computed `.out` and `.json` audit outputs live directly in [`analysis/`](analysis/). To browse the interactive explainer, visit **[tigboatnc.github.io/RAG-Triggers-are-Length-Confounded](https://tigboatnc.github.io/RAG-Triggers-are-Length-Confounded/)** or serve [`website/`](website/) locally:
 
 ```bash
 python3 -m http.server -d website 8000

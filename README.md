@@ -1,19 +1,35 @@
-# Length Is the Floor (May 2026 Study + December 2026 Post-Mortem)
+# Length Is the Floor: Auditing Dynamic-RAG Triggers
 
-> **Archival Notice (December 2026)**  
-> **Original study executed in May 2026** ([paper](paper/main-render.pdf), [live interactive explainer](https://tigboatnc.github.io/RAG-Triggers-are-Length-Confounded/), [source](website/index.html)).  
-> **Archival Post-Mortem & Literature Outlook conducted in December 2026 using frontier LLMs**, combining a first-principles audit of the manuscript, decoding pipeline, math, logs, and judge cache with a 176-paper OpenAlex + arXiv sweep covering May–December 2026.
->
-> **Bottom line:** The published numbers match the experiment logs faithfully, and a narrow within-model signal survives length control on Qwen2.5-7B. However, the headline thesis (*"four length-residualized triggers from three families predict retrieval helpfulness, led by FCT"*) does **not** hold as stated—due to a distractor-filtering prompt inversion, cross-architecture Simpson's-paradox pooling, an undisclosed post-hoc model drop, a non-online `9.4×–22.0×` flagship metric, and subtle LLM harness bugs (`bf16` attention kernel mismatch, missing `<turn|>` stop tokens, and regex boundary splits). The code, paper, and interactive explorer are preserved cleanly here so practitioners can learn directly from those failure modes and see how the field moved on by late 2026.
+**[Working Paper (May 2026)](paper/main-render.pdf)** · **[Live Interactive Explainer](https://tigboatnc.github.io/RAG-Triggers-are-Length-Confounded/)** · **[Dec 2026 Literature Outlook](docs/LITERATURE_OUTLOOK_DEC2026.md)**
+
+> **Archival Note:** Original experiments ran in **May 2026**; audited and archived in **December 2026** via a blind, first-principles frontier-LLM post-mortem and a 176-paper OpenAlex + arXiv sweep.
+
+## Abstract
+
+Dynamic retrieval-augmented generation (RAG) systems try to decide *when* to retrieve external documents from a scalar uncertainty signal, typically evaluated by raw AUROC against single-run answer correctness. Because uncertainty aggregators and correctness metrics both covary with response length, raw AUROC can reward triggers that merely track verbosity rather than genuine need for external evidence. In May 2026, we audited 16 training-free dynamic-RAG triggers across seven signal families on `Qwen2.5-7B-Instruct` and `Gemma-4-26B-A4B-it` over `HotpotQA` and `2WikiMultiHopQA` ($n = 800$ paired traces), residualizing every signal against log response length and scoring against a paired counterfactual target (`lift_em = +1`). While the original analysis reported four Bonferroni-surviving triggers led by **First-Commitment Time (`FCT`)**, a December 2026 first-principles audit of the codebase and logs showed that the headline claim does not hold as stated—uncovering a distractor-filtering prompt inversion, cross-model Simpson's-paradox pooling, prohibitive trigger compute (`9.4×–22.0×` always-retrieve cost), and subtle inference-harness traps. This repository preserves the cleaned manuscript, interactive explainer, and analysis code alongside the full technical post-mortem and a survey of how adaptive retrieval moved on by late 2026.
 
 ---
 
-## 1. What the May 2026 Study Asked & What Is in This Repo
+## First-Pass Summary (In Plain English)
 
-The original project audited **16 training-free dynamic-RAG retrieval triggers across 7 signal families** (`Qwen2.5-7B-Instruct` and `Gemma-4-26B-A4B-it` on `HotpotQA` and `2WikiMultiHopQA`, $n = 800$ paired traces). Building on length-confounding critiques of LLM uncertainty estimation ([Santilli et al., ACL 2025](https://arxiv.org/abs/2504.13677); [Vashurin et al., EMNLP 2025](https://arxiv.org/abs/2505.19060)), it asked two questions:
+If you only have a minute, here is the whole story without the jargon:
 
-1. After removing response length via OLS residualization (`s_resid = s - alpha - beta * log(tokens + 1)`), do training-free dynamic-RAG triggers still predict whether external evidence flips a wrong answer to a right one (`lift_em = +1`)?
-2. Does a proposed answer-stabilization metric, **First-Commitment Time (`FCT`)**, capture pre-commitment uncertainty better than entropy, attention (`DRAGIN-RIND`), or consistency baselines?
+- **The question:** Some AI systems try to save search costs by watching how "uncertain" a model looks mid-answer—pausing to look up documents only when token probabilities dip or intermediate answers wobble. The catch is that **longer answers naturally accumulate larger uncertainty spikes**, so a trigger can look predictive simply by firing on long responses.
+- **What we tested (May 2026):** We benchmarked 16 trigger signals across 800 multi-hop QA problems, statistically stripped out answer length, and checked whether the remaining signal predicted when clean reference text fixed a wrong answer. Four signals appeared to beat length, led by `FCT` (how late in the reasoning trace the model's answer stops changing).
+- **What broke on closer inspection (December 2026 post-mortem):** Seven months later, we had frontier LLMs audit every script, equation, and output file from scratch before building further. Every table matched the experiment logs, and a modest within-model signal held up on `Qwen2.5-7B`—**but four flaws broke the headline thesis:**
+  1. *Wrong baseline:* The "closed-book" script was already passing all 10 benchmark paragraphs (including the gold answer paragraphs) alongside distractors, so the experiment measured **distractor noise tolerance**, not **missing knowledge**.
+  2. *Upside-down economics:* Computing `FCT` required sampling 5 extra continuations at every sentence, costing **10×–22× more GPU time** than simply running retrieval on every query—and mathematically reduced to an existing retrospective metric (`t*`).
+  3. *Simpson's paradox:* Pooling a terse model (`Qwen`) with a twice-as-verbose model (`Gemma`) artificially depressed the raw length baseline, manufacturing pooled winners that did not survive inside any single model (and a third model, `Phi-4-mini`, had been dropped after failing).
+  4. *Silent LLM harness bugs:* Using different `bf16` PyTorch attention kernels (`eager` vs. `sdpa`) between the two arms flipped **14.5%** of Gemma's answers on identical prompts, while missing Gemma's `<turn|>` stop token and over-aggressive regex rules corrupted extracted answers (`"McLaren Vale" → "Mc"`).
+- **Where the field went next:** Between May and December 2026, both production serving (`vLLM` / `SGLang` prefix caching) and academic research moved away from mid-sentence sampling triggers—toward **sub-millisecond (`0`-token) pre-generation probes**, **cheap post-retrieval checks**, and **RL-trained search agents** (`Search-R1`, `CARL`).
+
+*Interested in the technical breakdown, exact numbers, or the late-2026 literature map? Everything is documented in detail below.*
+
+---
+
+## 1. Repository Map & May 2026 Study Setup
+
+The May 2026 pipeline evaluated **16 training-free triggers across 7 signal families** (`Qwen2.5-7B-Instruct` and `Gemma-4-26B-A4B-it` on `HotpotQA` and `2WikiMultiHopQA`, $n = 800$ paired traces). Building on length-confounding critiques of LLM uncertainty estimation ([Santilli et al., ACL 2025](https://arxiv.org/abs/2504.13677); [Vashurin et al., EMNLP 2025](https://arxiv.org/abs/2505.19060)), it tested OLS length residualization (`s_resid = s - alpha - beta * log(tokens + 1)`) and **First-Commitment Time (`FCT`)** against `lift_em = +1`.
 
 ### Cleaned Repository Map
 
